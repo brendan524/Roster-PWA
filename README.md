@@ -162,7 +162,31 @@ quantity for each Xero pay item — no dollar amounts — plus anything to check
   Non-Teaching Duties = 0.5 h per course + travel time to client sites; Vehicle km for those trips;
   First Aid + Laundry allowances = 1 per week worked. Out-of-hours courses are flagged.
 - **Contractors**: hours to check their invoices. **Offshore**: days worked, leave, problems.
+- **Who counts as what:** an employment type on record wins — Xero first, then the staff file's Employment
+  Status (`Casual`, `Part-time`, `Full-time`, `Contract…`). A casual with the Leave tab switched off is still a
+  casual. Only someone with no type on record and leave switched off is treated as a contractor.
+  `python -m app.cli list-staff` shows how each person is paid ("pay as …").
 - Directors / auto-clocked staff are left out.
+
+**Approvals (not paid unless approved).** The report doesn't pay: time clocked outside the rostered times, a
+rostered shift with no clock-in or out, or a clock-in with no rostered shift. Each one is listed under
+**Clock → Approvals** (this fortnight and the last) and in the daily check email, with a link straight to it
+(`APP_URL/?approvals=1`). A pay approver (`PAY_APPROVERS`, Staff IDs, default `AB0001`; add Dylan's) taps
+**Approve — pay it**, and the report then pays it:
+- outside the roster → the whole clocked time (fitness), or the extra added to Non-Teaching Duties (First Aid);
+- no clock-in → paid exactly as rostered;
+- no rostered shift → the clocked time, as ordinary hours.
+
+If the clock-ins change afterwards so there's more time than was approved, it needs approving again.
+**Undo** takes an approval back.
+
+**Offshore (salaried) extras**, in pesos:
+- **Incentives** for a month are paid in the **last pay run of the following month** (October's on the last
+  November pay day). Until then the report shows them under "Not this pay".
+- **Fuel Allowance (PHP)** `OFFSHORE_FUEL_ALLOWANCE` (1000) for everyone offshore on the **first pay run of
+  each month** (the first pay day that falls in the month).
+- **Travel Allowance (PHP)** on **every** pay run for the people in `OFFSHORE_TRAVEL_ALLOWANCE`, e.g.
+  `AB0005:1000` for Dylan (on top of the fuel allowance).
 
 Travel (First Aid, trainers with "First Aid travel paid" ticked under Team → Staff — Judy and Jody): per day,
 HQ → each client site in order → HQ, benchmarked from `OFFICE_ADDRESS` (Unit 2, 7-9 Butler Way, Tullamarine VIC
@@ -248,6 +272,7 @@ docker compose exec roster-app python -m app.cli list-kiosks
 docker compose exec roster-app python -m app.cli remove-kiosk 2          # lost/retired kiosk device
 docker compose exec roster-app python -m app.cli set-leave AB0012 no      # contractor: no leave, Leave tab hidden
 docker compose exec roster-app python -m app.cli set-auto-clock AB0001 yes  # clocked in/out at rostered start/end automatically
+# (If they also clock in themselves, that clock-in is used, and they are still clocked out at the rostered end.)
 ```
 
 Auto-clock (AB0001 and AB0002 by default) adds punches marked "automatic" at each rostered shift start

@@ -474,3 +474,36 @@ def test_auto_clock_at_rostered_times(client, source):
     day = client.get(f"/api/admin/clock?day={today.isoformat()}").json()
     s = next(x for x in day["sessions"] if x["staff_id"] == "AB0001")
     assert {f["code"] for f in s["flags"]} <= {"auto", "on_clock", "no_clock_out"}
+
+
+def test_auto_clock_still_clocks_out_when_they_clock_in_themselves(source):
+    """Auto-clocked staff (e.g. Aaron) who tap Clock in themselves: no second, automatic clock-in, and
+    they're still clocked out at the rostered end, unless they clock out themselves."""
+    from app import autoclock
+    from app.deps import get_roster_service
+    from app.punches import record_punch
+
+    add_staff("AB0002", None)
+    with SessionLocal() as db:
+        db.get(Staff, "AB0002").auto_clock = True
+        db.commit()
+    today = utcnow().astimezone(MEL).date() - timedelta(days=1)
+    source.tabs = {f"{m:%Y-%m}": [HEADER] for m in (today, today + timedelta(days=1))}
+    source.tabs[f"{today:%Y-%m}"] += [
+        [today.isoformat(), "AB0002", "Aaron", "Admin", "Office", "06:00", "08:00", "AB HQ", "", "", ""],
+        [today.isoformat(), "AB0002", "Aaron", "Admin", "Office", "12:00", "14:00", "AB HQ", "", "", ""]]
+    service = app.dependency_overrides[get_roster_service]()
+    s1 = datetime.combine(today, datetime.min.time().replace(hour=6), MEL).astimezone(UTC)
+    s2 = datetime.combine(today, datetime.min.time().replace(hour=12), MEL).astimezone(UTC)
+    with SessionLocal() as db:
+        staff = db.get(Staff, "AB0002")
+        record_punch(db, staff=staff, kind="in", source="personal", client_id="own-in-1",
+                     occurred_at=s1 - timedelta(minutes=4))  # taps in at 05:56
+        record_punch(db, staff=staff, kind="in", source="personal", client_id="own-in-2",
+                     occurred_at=s2 + timedelta(minutes=2))
+        record_punch(db, staff=staff, kind="out", source="personal", client_id="own-out-2",
+                     occurred_at=s2 + timedelta(hours=2, minutes=10))  # clocks out himself after shift 2
+        assert autoclock.run(db, service, now=s2 + timedelta(hours=5)) == 1  # only shift 1's clock-out
+        assert autoclock.run(db, service, now=s2 + timedelta(hours=6)) == 0
+    assert [(p.kind, p.source) for p in punches_for("AB0002")] == [
+        ("in", "personal"), ("out", "auto"), ("in", "personal"), ("out", "personal")]

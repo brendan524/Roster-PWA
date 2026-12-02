@@ -426,10 +426,14 @@ def leave_balance(staff_id: str) -> int:
 
 
 def list_staff() -> int:
+    from app.models import XeroEmployeeLink
+    from app.payreport import employment
     with SessionLocal() as db:
+        links = {l.staff_id: l for l in db.query(XeroEmployeeLink)}
         for s in db.query(Staff).order_by(Staff.staff_id):
             flags = [s.role, s.location_type] + ([] if s.has_leave else ["no-leave"]) + (["auto-clock"] if s.auto_clock else []) + ([] if s.active else ["INACTIVE"])
-            print(f"{s.staff_id:<8} {s.name:<22} {s.email or '-':<28} {s.department:<20} {' '.join(flags)}")
+            pay = f"pay as {employment(s, links.get(s.staff_id))}"
+            print(f"{s.staff_id:<8} {s.name:<22} {s.email or '-':<28} {s.department:<20} {pay:<18} {' '.join(flags)}")
     return 0
 
 

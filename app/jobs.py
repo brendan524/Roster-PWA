@@ -89,6 +89,19 @@ def build_digest(db: Session, service: RosterService, now: datetime) -> str | No
         if problems:
             sections.append(f"Clock-in problems on {_fmt_day(day)} (fix on the Clock tab):\n" + "\n".join(problems))
 
+    # Time that isn't paid until an approver OKs it (Clock → Approvals).
+    try:
+        from app.api.pay import needing_approval
+        waiting = [n for n in needing_approval(db, service) if n["approved_by"] is None]
+    except Exception:  # noqa: BLE001 — roster unreadable: the roster alert covers it
+        log.warning("Digest: couldn't work out approvals", exc_info=True)
+        waiting = []
+    if waiting:
+        url = get_settings().app_url.rstrip("/")
+        lines = [f"• {n['name']} — {n['what']}" for n in waiting]
+        sections.append("Not paid unless approved — approve or leave unpaid"
+                        + (f" at {url}/?approvals=1" if url else " on the Clock tab → Approvals") + ":\n" + "\n".join(lines))
+
     from app.api.keys import outstanding_for
     leavers = [s for s in db.query(Staff).filter_by(active=False) if outstanding_for(db, s.staff_id)]
     if leavers:

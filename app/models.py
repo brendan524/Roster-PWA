@@ -1,6 +1,6 @@
 from datetime import date, datetime, time
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, LargeBinary, Numeric, String, Text, Time, func
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, LargeBinary, Numeric, String, Text, Time, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -276,6 +276,24 @@ class EmailOutbox(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str] = mapped_column(String(500), default="")
+
+
+class PayApproval(Base):
+    """An approver's OK to pay time the pay report wouldn't pay on its own: clocked outside the
+    rostered times ("extra"), a rostered shift with no clock-in or out ("no_clock"), or a
+    clock-in with no rostered shift ("unrostered"). One per shift (or unrostered clock-in)."""
+
+    __tablename__ = "pay_approvals"
+    __table_args__ = (UniqueConstraint("staff_id", "work_date", "start", "kind", name="uq_pay_approval"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    staff_id: Mapped[str] = mapped_column(ForeignKey("staff.staff_id", ondelete="CASCADE"), index=True)
+    work_date: Mapped[date] = mapped_column(Date)
+    start: Mapped[str] = mapped_column(String(5))  # rostered start ("HH:MM"); for unrostered, the clock-in time
+    kind: Mapped[str] = mapped_column(String(12))  # extra | no_clock | unrostered
+    minutes: Mapped[int] = mapped_column(Integer)  # what was approved (re-approval needed if it grows)
+    approved_by: Mapped[str] = mapped_column(String(32))
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class BlueConnection(Base):

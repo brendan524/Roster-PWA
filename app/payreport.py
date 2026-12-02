@@ -35,7 +35,7 @@ from sqlalchemy.orm import Session
 from app import holidays, travel
 from app.config import get_settings
 from app.leave import count_days, label_for, leave_on_days
-from app.models import ExpenseClaim, LeaveRequest, PayReport, Punch, Staff, XeroEmployeeLink
+from app.models import ExpenseClaim, LeaveRequest, PayApproval, PayReport, Punch, Staff, XeroEmployeeLink
 from app.punches import analyse, effective_punches, local_day_bounds, pair_sessions, shift_bounds
 from app.roster import STANDARD_LUNCH_MIN, RosterService, Shift, short_lunch_minutes
 
@@ -51,6 +51,7 @@ CASUAL_HOURS, ORDINARY_HOURS, PH_HOURS, OVERTIME = "Casual Ordinary Hours", "Ord
 TEACHING, NON_TEACHING, VEHICLE = "Sessional Teaching", "Non-Teaching Duties", "Vehicle Allowance (cents per KM)"
 FIRST_AID_ALLOW, LAUNDRY, BROKEN, FARES = "First Aid Allowance", "Laundry Allowance", "Broken Shift Allowance", "Excess Fares Allowance"
 REIMBURSE, INCENTIVE = "Reimbursement", "Incentive"
+FUEL, TRAVEL = "Fuel Allowance (PHP)", "Travel Allowance (PHP)"
 
 
 # ---- periods -----------------------------------------------------------------------
@@ -65,6 +66,28 @@ def period_for(d: date) -> tuple[date, date]:
 
 def pay_day(end: date) -> date:
     return end + timedelta(days=get_settings().pay_day_offset_days)
+
+
+def first_run_of_month(end: date) -> bool:
+    """Is this the month's first pay run (the first pay day falling in its month)?"""
+    return (pay_day(end) - timedelta(days=PERIOD_DAYS)).month != pay_day(end).month
+
+
+def last_run_end(year: int, month: int) -> date:
+    """End of the fortnight whose pay day is the last one in the given month."""
+    first_next = date(year + (month == 12), month % 12 + 1, 1)
+    end = period_for(first_next - timedelta(days=get_settings().pay_day_offset_days + 1))[1]
+    while pay_day(end) >= first_next:
+        end -= timedelta(days=PERIOD_DAYS)
+    while pay_day(end + timedelta(days=PERIOD_DAYS)) < first_next:
+        end += timedelta(days=PERIOD_DAYS)
+    return end
+
+
+def incentive_due_end(month_of: date) -> date:
+    """Offshore incentives for a month are paid in the last pay run of the following month."""
+    nxt = date(month_of.year + (month_of.month == 12), month_of.month % 12 + 1, 1)
+    return last_run_end(nxt.year, nxt.month)
 
 
 def round15(hours: float) -> float:
@@ -82,21 +105,33 @@ def _mins(td: timedelta) -> int:
 # ---- who's who -----------------------------------------------------------------------
 
 def employment(staff: Staff, link: XeroEmployeeLink | None) -> str:
-    """casual | part-time | full-time | contractor | salaried | director | unknown"""
+    """casual | part-time | full-time | contractor | salaried | director | unknown
+
+    An employment type on record (Xero first, then the staff file) wins over the Leave
+    switch: casuals often have the Leave tab off (they don't take leave in the app) but
+    are still employees, paid through Xero."""
     status = staff.employment_status.strip().lower()
     if staff.location_type == "offshore":
         return "salaried"
     if status.startswith("director") or staff.auto_clock:
         return "director"
+    basis = link.employment_basis if link else ""
+    if basis == "CASUAL":
+        return "casual"
+    if basis == "PARTTIME":
+        return "part-time"
+    if basis == "FULLTIME":
+        return "full-time"
+    if status.startswith("contract"):
+        return "contractor"
+    if status.startswith("casual"):
+        return "casual"
+    if status.startswith("part"):
+        return "part-time"
+    if status.startswith("full"):
+        return "full-time"
     if not staff.has_leave:
         return "contractor"
-    basis = link.employment_basis if link else ""
-    if basis == "CASUAL" or status.startswith("casual"):
-        return "casual"
-    if basis == "PARTTIME" or status.startswith("part"):
-        return "part-time"
-    if basis == "FULLTIME" or status.startswith("full"):
-        return "full-time"
     return "unknown"
 
 
@@ -119,6 +154,7 @@ class Person:
     teaching_delivered: float = 0.0  # for the 800-hour tracker (uncapped, courses actually worked)
     expenses: list[str] = field(default_factory=list)
     expense_ids: list[int] = field(default_factory=list)
+    later: list[str] = field(default_factory=list)  # approved, but paid in a later pay run
 
     def add(self, item: str, qty: float) -> None:
         if qty:
@@ -128,7 +164,7 @@ class Person:
         return {"staff_id": self.staff_id, "name": self.name, "employment": self.employment,
                 "teams": sorted(self.teams), "items": [{"item": k, "qty": v} for k, v in self.items.items()],
                 "shifts": self.shifts, "flags": self.flags, "leave": self.leave,
-                "expenses": self.expenses, "expense_ids": self.expense_ids,
+                "expenses": self.expenses, "expense_ids": self.expense_ids, "later": self.later,
                 "teaching_delivered": round(self.teaching_delivered, 2)}
 
 
@@ -171,6 +207,27 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
 
     fa_days: dict[str, dict[date, list]] = defaultdict(lambda: defaultdict(list))
     fit_days: dict[str, dict[date, list]] = defaultdict(lambda: defaultdict(list))
+    fa_extra: dict[str, dict[date, float]] = defaultdict(lambda: defaultdict(float))  # approved extra (h)
+
+    # Time the report won't pay on its own until an approver OKs it (PAY_APPROVERS).
+    approvals = {(a.staff_id, a.work_date, a.start, a.kind): a for a in db.query(PayApproval).filter(
+        PayApproval.work_date >= start - timedelta(days=1), PayApproval.work_date <= end + timedelta(days=1))}
+    needs: list[dict] = []
+
+    def approval(sid: str, d: date, st: str, kind: str, minutes: int, what: str, name: str) -> PayApproval | None:
+        """Record that this needs approval; return the approval if it covers it (re-approve if it grew)."""
+        a = approvals.get((sid, d, st, kind))
+        ok = a if a is not None and minutes <= a.minutes + TOLERANCE_MIN else None
+        if start <= d <= end:
+            needs.append({"staff_id": sid, "name": name, "date": d.isoformat(), "start": st, "kind": kind,
+                          "minutes": minutes, "what": what,
+                          "approved_by": (staff[a.approved_by].name if a.approved_by in staff else a.approved_by) if ok else None,
+                          "approved_at": ok.approved_at.isoformat() if ok else None,
+                          "was_approved_minutes": a.minutes if a is not None and ok is None else None})
+        return ok
+
+    def by_whom(a: PayApproval) -> str:
+        return staff[a.approved_by].name if a.approved_by in staff else a.approved_by
 
     for sh in sorted(in_period, key=lambda x: (x.date, x.start)):
         pr = person(sh.staff_id, sh.staff_name)
@@ -195,14 +252,21 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
             row["paid_hours"] = 0
             if lv and lv["status"] == "approved" and not lv["half"]:
                 continue  # on leave: nothing to pay or flag for the shift (leave is listed separately)
-            if rs < now:
-                row["notes"].append("Didn't clock in — not paid")
-                pr.flags.append(f"{_day(sh.date)} {sh.start}–{sh.end}: no clock-in or clock-out (rostered, not paid)")
-            continue
-        if cin is None:
+            if rs >= now:
+                continue
+            ok = approval(sh.staff_id, sh.date, sh.start, "no_clock", _mins(re_ - rs),
+                          f"{_day(sh.date)} {sh.start}–{sh.end}: rostered, but no clock-in or clock-out", pr.name)
+            if ok is None:
+                row["notes"].append("Didn't clock in — not paid unless approved")
+                pr.flags.append(f"{_day(sh.date)} {sh.start}–{sh.end}: no clock-in or clock-out — not paid unless approved")
+                continue
+            row["notes"].append(f"Didn't clock in — approved by {by_whom(ok)}, paid as rostered")
+            row["approved_day"] = True
+            cin, cout = rs, re_  # paid exactly as rostered
+        elif cin is None:
             row["notes"].append("No clock-in — rostered start used")
             pr.flags.append(f"{_day(sh.date)}: no clock-in — paid from the rostered start; check")
-        if cout is None:
+        if sess is not None and cout is None:
             row["notes"].append("No clock-out — rostered end used")
             pr.flags.append(f"{_day(sh.date)}: no clock-out — paid to the rostered end; check")
         a, b = max(rs, cin or rs), min(re_, cout or re_)
@@ -234,8 +298,17 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
                 pr.flags.append(f"{_day(sh.date)}: {why} — {dock:g} h docked from Non-Teaching Duties")
             fa_days[sh.staff_id][sh.date].append((sh, teaching, dock))
             if extra > 15:
-                row["notes"].append(f"{extra} min clocked outside the roster (not paid unless approved)")
-                pr.flags.append(f"{_day(sh.date)}: clocked {extra} min longer than the rostered shift")
+                ok = approval(sh.staff_id, sh.date, sh.start, "extra", extra,
+                              f"{_day(sh.date)} {sh.start}–{sh.end}: clocked {row['clock_in'] or '?'}–{row['clock_out'] or '?'}, "
+                              f"{extra} min outside the roster", pr.name)
+                if ok is None:
+                    row["notes"].append(f"{extra} min clocked outside the roster — not paid unless approved")
+                    pr.flags.append(f"{_day(sh.date)}: clocked {extra} min outside the roster — not paid unless approved")
+                else:
+                    hrs = round15(extra / 60)
+                    fa_extra[sh.staff_id][sh.date] += hrs
+                    row["notes"].append(f"{extra} min outside the roster — approved by {by_whom(ok)}, "
+                                        f"{hrs:g} h added to Non-Teaching Duties")
             wd, st_t, en_t = sh.date.weekday(), time.fromisoformat(sh.start), time.fromisoformat(sh.end)
             outside = (wd == 6 or (wd < 5 and (st_t < time(7) or en_t > time(19) or sh.overnight))
                        or (wd == 5 and (st_t < time(7) or en_t > time(12, 30) or sh.overnight)))
@@ -259,17 +332,47 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
                 row["notes"].append(f"{' and '.join(w for w in why if w)} — {docked:g} h docked")
                 pr.flags.append(f"{_day(sh.date)}: {' and '.join(w for w in why if w)} — {docked:g} h docked")
             if extra > TOLERANCE_MIN:
-                row["notes"].append(f"{extra} min clocked outside the roster — not paid unless you approve")
-                pr.flags.append(f"{_day(sh.date)}: {extra} min clocked outside the roster — not paid unless you approve")
+                ok = approval(sh.staff_id, sh.date, sh.start, "extra", extra,
+                              f"{_day(sh.date)} {sh.start}–{sh.end}: clocked {row['clock_in'] or '?'}–{row['clock_out'] or '?'}, "
+                              f"{extra} min outside the roster", pr.name)
+                if ok is None:
+                    row["notes"].append(f"{extra} min clocked outside the roster — not paid unless approved")
+                    pr.flags.append(f"{_day(sh.date)}: {extra} min clocked outside the roster — not paid unless approved")
+                else:
+                    # Approved: pay the whole clocked time (lateness is still netted off).
+                    paid = max(paid, round15(_h((cout or re_) - (cin or rs))))
+                    row["paid_hours"] = paid
+                    row["notes"].append(f"{extra} min outside the roster — approved by {by_whom(ok)}, paid as clocked")
         fit_days[sh.staff_id][sh.date].append((sh, paid, ph))
 
-    # Clock-ins with no rostered shift
+    # Clock-ins with no rostered shift: not paid unless approved (then paid as clocked, as ordinary hours).
     for x in sessions:
         if x.shift is None and x.staff_id in staff:
             at = (x.clock_in or x.clock_out).occurred_at.astimezone(tz)
-            if start <= at.date() <= end and employment(staff[x.staff_id], links.get(x.staff_id)) != "director":
-                person(x.staff_id, x.staff_id).flags.append(
-                    f"{_day(at.date())}: clocked {'in' if x.clock_in else 'out'} at {at:%H:%M} with no rostered shift — not paid")
+            emp = employment(staff[x.staff_id], links.get(x.staff_id))
+            if not (start <= at.date() <= end) or emp == "director":
+                continue
+            pr = person(x.staff_id, x.staff_id)
+            if not (x.clock_in and x.clock_out):
+                pr.flags.append(f"{_day(at.date())}: clocked {'in' if x.clock_in else 'out'} at {at:%H:%M} with no rostered "
+                                "shift and no matching clock-" + ("out" if x.clock_in else "in") + " — not paid")
+                continue
+            t_in, t_out = x.clock_in.occurred_at.astimezone(tz), x.clock_out.occurred_at.astimezone(tz)
+            mins = _mins(t_out - t_in)
+            ok = approval(x.staff_id, at.date(), f"{t_in:%H:%M}", "unrostered", mins,
+                          f"{_day(at.date())}: clocked {t_in:%H:%M}–{t_out:%H:%M} with no rostered shift", pr.name)
+            if ok is None:
+                pr.flags.append(f"{_day(at.date())}: clocked {t_in:%H:%M}–{t_out:%H:%M} with no rostered shift — "
+                                "not paid unless approved")
+                continue
+            paid = round15(mins / 60)
+            pr.shifts.append({"date": at.date().isoformat(), "start": f"{t_in:%H:%M}", "end": f"{t_out:%H:%M}",
+                              "location": "", "department": "", "role": "", "clock_in": f"{t_in:%H:%M}",
+                              "clock_out": f"{t_out:%H:%M}", "rostered_hours": 0, "clocked_hours": paid,
+                              "paid_hours": None if emp == "salaried" else paid, "unrostered": True,
+                              "notes": [f"No rostered shift — approved by {by_whom(ok)}, paid as clocked"]})
+            if emp not in ("salaried", "contractor"):
+                fit_days[x.staff_id][at.date()].append((None, paid, holidays.holiday(at.date())))
 
     # Fitness totals
     for sid, days in fit_days.items():
@@ -354,7 +457,7 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
                             row["travel"] = {"km": km, "hours": hours}
                             break
             docked = min(sum(dk for _, _t, dk in entries), non_teaching)
-            non_teaching = round(non_teaching - docked, 2)
+            non_teaching = round(non_teaching - docked + fa_extra[sid].get(d, 0), 2)
             pr.add(NON_TEACHING, non_teaching)
             if teach + non_teaching > FA_DAY_HOURS:
                 pr.flags.append(f"{_day(d)}: {teach + non_teaching:g} h paid (teaching {teach:g} + non-teaching "
@@ -370,11 +473,17 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
         if st is None or (c.paid_in_period is None and c.decided_at and c.decided_at.astimezone(tz).date() > end + timedelta(days=1)):
             continue  # approved after this report was due: goes in the next one
         pr = person(c.staff_id, st.name)
+        sym = "₱" if c.currency == "PHP" else "$"
+        if c.kind == "incentive" and c.paid_in_period is None and employment(st, links.get(c.staff_id)) == "salaried":
+            due = incentive_due_end(c.expense_date)  # paid in the last pay run of the following month
+            if due > end:
+                pr.later.append(f"{sym}{float(c.amount):,.2f} incentive for {c.expense_date:%B %Y} — paid on "
+                                f"{pay_day(due):%a %-d %b} (the last pay run of {pay_day(due):%B})")
+                continue
         base = INCENTIVE if c.kind == "incentive" else REIMBURSE
         item = base if c.currency == "AUD" else f"{base} ({c.currency})"
         pr.add(item, float(c.amount))
         pr.expense_ids.append(c.id)
-        sym = "₱" if c.currency == "PHP" else "$"
         if c.kind == "incentive" and c.incentive_type == "monthly":
             n = len(json.loads(c.details)) if c.details else 0
             what = f"Monthly incentive, {c.expense_date:%B %Y} ({n} booking{'s' if n != 1 else ''})"
@@ -400,10 +509,30 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
         span = _day(a) if a == b else f"{_day(a)} – {_day(b)}"
         pr.leave.append(f"{label_for(st, r.leave_type)}: {float(days_n):g} day{'s' if days_n != 1 else ''} ({span})")
 
+    # Offshore allowances (pesos): fuel for everyone on the month's first pay run; set people every pay.
+    every_pay = {}
+    for part in s.offshore_travel_allowance.split(","):
+        if ":" in part:
+            sid, amt = part.split(":", 1)
+            try:
+                every_pay[sid.strip().upper()] = float(amt)
+            except ValueError:
+                pass
+    for st in staff.values():
+        if not st.active or employment(st, links.get(st.staff_id)) != "salaried":
+            continue
+        fuel = s.offshore_fuel_allowance if first_run_of_month(end) else 0
+        travel_amt = every_pay.get(st.staff_id, 0)
+        if fuel or travel_amt:
+            pr = person(st.staff_id, st.name)
+            pr.add(FUEL, fuel)
+            pr.add(TRAVEL, travel_amt)
+
     for pr in people.values():
         if pr.employment == "salaried":
-            pr.items = {k: v for k, v in pr.items.items() if k.startswith((REIMBURSE, INCENTIVE))}
-            worked = {row["date"] for row in pr.shifts if row.get("clock_in") or row.get("clock_out")}
+            pr.items = {k: v for k, v in pr.items.items() if k.startswith((REIMBURSE, INCENTIVE, FUEL, TRAVEL))}
+            worked = {row["date"] for row in pr.shifts
+                      if row.get("clock_in") or row.get("clock_out") or row.get("approved_day")}
             pr.items["Days worked"] = len(worked)
 
     order = {"casual": 0, "part-time": 0, "full-time": 0, "unknown": 0, "director": 0, "contractor": 1, "salaried": 2}
@@ -413,6 +542,7 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
         "period_start": start.isoformat(), "period_end": end.isoformat(), "pay_day": pay_day(end).isoformat(),
         "generated_at": now.isoformat(),
         "people": [p.out() for p in out_people],
+        "approvals": sorted(needs, key=lambda n: (n["approved_by"] is not None, n["date"], n["name"].lower())),
         "tracker": teaching_tracker(db, staff, {p.staff_id: p.teaching_delivered for p in out_people}, end),
     }
 
@@ -485,6 +615,8 @@ def email_text(rep: dict) -> str:
                         lines.append(f"  {date.fromisoformat(s['date']):%a %-d %b} {s['start']}–{s['end']}: {n}")
             for ex in p.get("expenses", []):
                 lines.append(f"  Claim: {ex}")
+            for ex in p.get("later", []):
+                lines.append(f"  Not this pay: {ex}")
             for lv in p["leave"]:
                 lines.append(f"  Leave: {lv}")
             for f in p["flags"]:

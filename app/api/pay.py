@@ -12,7 +12,7 @@ from app import mailer, payreport, travel
 from app.config import get_settings
 from app.db import get_db
 from app.deps import admin_staff, get_roster_service
-from app.models import ExpenseClaim, PayReport, Staff, TravelLeg, Venue
+from app.models import ExpenseClaim, PayApproval, PayReport, Staff, TravelLeg, Venue
 from app.roster import RosterService, RosterUnavailable
 
 router = APIRouter(prefix="/api/admin", tags=["pay"])
@@ -95,6 +95,66 @@ def email_now(end: date, _: Staff = Depends(admin_staff), db: Session = Depends(
     rep = _build(db, service, payreport.period_for(end)[1])
     if not send(db, rep):
         raise HTTPException(500, "Couldn't queue the email — try again.")
+    db.commit()
+    return {"ok": True}
+
+
+# ---- approvals: time the pay report won't pay until someone OKs it -------------------
+
+def pay_approvers() -> set[str]:
+    return {x.strip().upper() for x in get_settings().pay_approvers.split(",") if x.strip()}
+
+
+def needing_approval(db: Session, service: RosterService, periods: int = 2) -> list[dict]:
+    """This fortnight's and the last one's: unrostered clock-ins, missed clock-ins, time outside the roster."""
+    cur_end = payreport.period_for(service.today())[1]
+    out = []
+    for i in range(periods):
+        out += _build(db, service, cur_end - timedelta(days=payreport.PERIOD_DAYS * i)).get("approvals", [])
+    return sorted(out, key=lambda n: (n["approved_by"] is not None, n["date"], n["name"].lower()))
+
+
+@router.get("/approvals")
+def approvals(admin: Staff = Depends(admin_staff), db: Session = Depends(get_db),
+              service: RosterService = Depends(get_roster_service)):
+    return {"can_approve": admin.staff_id in pay_approvers(), "items": needing_approval(db, service)}
+
+
+class ApprovalIn(BaseModel):
+    staff_id: str = Field(max_length=32)
+    date: date
+    start: str = Field(pattern=r"^\d{2}:\d{2}$")
+    kind: str = Field(pattern="^(extra|no_clock|unrostered)$")
+
+
+def _approver(admin: Staff) -> None:
+    if admin.staff_id not in pay_approvers():
+        raise HTTPException(403, "Only the pay approvers can do this (PAY_APPROVERS).")
+
+
+@router.post("/approvals")
+def approve(body: ApprovalIn, admin: Staff = Depends(admin_staff), db: Session = Depends(get_db),
+            service: RosterService = Depends(get_roster_service)):
+    """Approve it to be paid. The minutes come from the current clock-ins, not the browser."""
+    _approver(admin)
+    rep = _build(db, service, payreport.period_for(body.date)[1])
+    item = next((n for n in rep.get("approvals", []) if n["staff_id"] == body.staff_id and n["date"] == body.date.isoformat()
+                 and n["start"] == body.start and n["kind"] == body.kind), None)
+    if item is None:
+        raise HTTPException(404, "That no longer needs approval (the roster or clock-ins have changed). Refresh.")
+    row = db.query(PayApproval).filter_by(staff_id=body.staff_id, work_date=body.date, start=body.start,
+                                          kind=body.kind).first() or PayApproval(
+        staff_id=body.staff_id, work_date=body.date, start=body.start, kind=body.kind)
+    row.minutes, row.approved_by, row.approved_at = item["minutes"], admin.staff_id, datetime.now(UTC)
+    db.add(row)
+    db.commit()
+    return {"ok": True, "approved_by": admin.name}
+
+
+@router.post("/approvals/undo")
+def unapprove(body: ApprovalIn, admin: Staff = Depends(admin_staff), db: Session = Depends(get_db)):
+    _approver(admin)
+    db.query(PayApproval).filter_by(staff_id=body.staff_id, work_date=body.date, start=body.start, kind=body.kind).delete()
     db.commit()
     return {"ok": True}
 

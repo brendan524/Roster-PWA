@@ -67,6 +67,11 @@ class Settings(BaseSettings):
     alert_email: str = ""  # system alerts (backups, Xero, roster sheet)
     leave_on_behalf_approvers: str = "AB0001"  # who can approve leave an admin recorded for someone (Brendan)
     expense_approvers: str = "AB0001"  # Staff IDs who can approve expense claims (and get the emails)
+    pay_approvers: str = "AB0001"  # Staff IDs who can approve unrostered / missed / extra clocked time for pay
+    # Offshore (salaried) allowances, in pesos. Fuel: everyone offshore, on the first pay run of each month.
+    offshore_fuel_allowance: float = 1000
+    # Extra travel allowance on every pay run, per person: "STAFFID:amount,..." (e.g. Dylan's "AB0005:1000").
+    offshore_travel_allowance: str = ""
     availability_email: str = ""  # whoever builds the roster (Dan): staff availability as it comes in
     app_url: str = ""  # e.g. https://hr.abgroup.au, for links in emails
     digest_hour: int = 7  # daily admin digest, local time; -1 = off

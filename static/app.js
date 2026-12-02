@@ -28,7 +28,7 @@ const state = {
   leaveFormOpen: false,
   leaveMsg: null,
   xero: null,         // /api/admin/xero/status (admins)
-  clockView: "day",   // day | pay (admin Clock tab)
+  clockView: "day",   // day | pay | approvals (admin Clock tab)
   pay: null,          // /api/admin/pay
   venues: null,       // /api/admin/venues
   expenses: null,     // /api/expenses/me
@@ -2158,6 +2158,7 @@ async function renderPay(end, reload = false) {
       : (p.items.length ? h("table", { class: "pay-items" }, p.items.map((it) => h("tr", {}, h("td", {}, it.item), h("td", {}, String(it.qty)))))
         : h("div", { class: "meta" }, "Nothing to pay this period")),
     (p.expenses || []).map((x) => h("div", { class: "pay-leave" }, `Expense: ${x}`)),
+    (p.later || []).map((x) => h("div", { class: "pay-leave" }, `Not this pay: ${x}`)),
     p.leave.map((l) => h("div", { class: "pay-leave" }, `Leave: ${l}`)),
     p.flags.length ? h("ul", { class: "pay-flags" }, p.flags.map((f) => h("li", {}, f))) : null,
     p.shifts.length ? h("button", { class: "link-btn dark small", onclick: () => { open.has(p.staff_id) ? open.delete(p.staff_id) : open.add(p.staff_id); renderPay(); } },
@@ -2247,14 +2248,59 @@ function venuesPanel() {
 
 function clockSwitch() {
   return h("div", { class: "segmented", role: "group", "aria-label": "Show" },
-    [["day", "Clock-ins"], ["pay", "Pay report"]].map(([v, label]) => h("button", {
+    [["day", "Clock-ins"], ["approvals", "Approvals"], ["pay", "Pay report"]].map(([v, label]) => h("button", {
       "aria-pressed": (state.clockView || "day") === v ? "true" : "false",
       onclick: () => { state.clockView = v; renderClock(); },
     }, label)));
 }
 
+// ---------- approvals: time that isn't paid until a pay approver OKs it ----------
+
+const APPROVAL_KIND = { extra: "Outside the roster", no_clock: "Didn't clock in", unrostered: "Not on the roster" };
+
+async function renderApprovals(reload = false) {
+  const head = h("div", { class: "page-head" }, h("h1", {}, "Approvals"),
+    h("div", { class: "updated" }, h("button", { class: "icon-btn", onclick: () => renderApprovals(true) }, "Refresh")));
+  if (!state.approvals || reload) {
+    if (!state.approvals) render(head, clockSwitch(), h("p", { class: "loading" }, "Checking clock-ins against the roster…"));
+    try { state.approvals = await api("/api/admin/approvals"); }
+    catch (ex) { return render(head, clockSwitch(), h("p", { class: "form-error" }, ex.message)); }
+  }
+  if (state.tab !== "clock" || state.clockView !== "approvals") return;
+  const A = state.approvals;
+  const waiting = A.items.filter((n) => !n.approved_by);
+  const done = A.items.filter((n) => n.approved_by);
+  const msg = h("p", { class: "form-error", hidden: true, role: "alert" });
+  const act = (n, undo) => async (e) => {
+    e.target.disabled = true; msg.hidden = true;
+    try {
+      await api(`/api/admin/approvals${undo ? "/undo" : ""}`, { method: "POST",
+        body: { staff_id: n.staff_id, date: n.date, start: n.start, kind: n.kind } });
+      await renderApprovals(true);
+    } catch (ex) { msg.textContent = ex.message; msg.hidden = false; e.target.disabled = false; }
+  };
+  const card = (n) => h("article", { class: `leave-req st-${n.approved_by ? "approved" : "pending"}` },
+    h("div", { class: "row1" }, h("b", {}, n.name),
+      h("span", { class: `pill ${n.approved_by ? "approved" : "pending"}` }, APPROVAL_KIND[n.kind] || n.kind)),
+    h("div", {}, n.what),
+    n.was_approved_minutes != null ? h("div", { class: "meta" }, `Approved earlier for ${n.was_approved_minutes} min — it's now ${n.minutes} min, so it needs approving again.`) : null,
+    n.approved_by ? h("div", { class: "meta" }, `Approved by ${n.approved_by}`) : null,
+    A.can_approve ? h("div", { class: "leave-actions" }, n.approved_by
+      ? h("button", { class: "btn small secondary", onclick: act(n, true) }, "Undo")
+      : h("button", { class: "btn small approve", onclick: act(n, false) }, "Approve — pay it")) : null);
+  render(
+    head, clockSwitch(),
+    h("p", { class: "hint" }, "Time the pay report won't pay unless it's approved: clocked outside the rostered times, a rostered shift with no clock-in, or a clock-in with no rostered shift. This fortnight and the last."
+      + (A.can_approve ? "" : " Only the pay approvers can approve.")),
+    msg,
+    waiting.length ? waiting.map(card) : h("div", { class: "empty" }, h("strong", {}, "Nothing waiting"), "Everyone clocked in line with the roster."),
+    done.length ? [h("h2", { class: "month-title" }, "Approved"), done.map(card)] : null,
+  );
+}
+
 function renderClock() {
   if (state.clockView === "pay") return renderPay();
+  if (state.clockView === "approvals") return renderApprovals();
   const d = state.clockData;
   banner.hidden = true;
   const isToday = d.day === d.today;
@@ -2319,13 +2365,15 @@ async function route() {
   }
 }
 
+const openApprovals = new URLSearchParams(location.search).get("approvals");
+if (openApprovals) history.replaceState(null, "", "/");
 const xeroReturn = new URLSearchParams(location.search).get("xero");
 if (xeroReturn) history.replaceState(null, "", "/");
 const blueReturn = new URLSearchParams(location.search).get("blue");
 if (blueReturn) history.replaceState(null, "", "/");
 
 async function start() {
-  state.roster = null; state.admin = null; state.tab = "mine"; state.clockData = null; state.clockDay = null;
+  state.roster = null; state.admin = null; state.tab = "mine"; state.clockData = null; state.clockDay = null; state.approvals = null;
   state.clock = null; state.clockMsg = null;
   state.leave = null; state.leaveAdmin = null; state.leaveFormOpen = false; state.leaveMsg = null;
   state.avail = null; state.adminAvail = null; state.availDateOpen = false; state.availMsg = null; state.availAllClashes = false;
@@ -2335,6 +2383,7 @@ async function start() {
   state.blueNav = { view: "list" }; state.blueWorkspaces = null; state.blueBoards = {}; state.blueRecords = {}; state.bluePeople = {};
   if (state.me.must_change_password) return renderChangePassword();
   setChrome(true);
+  if (openApprovals && state.me.role === "admin") { state.tab = "clock"; state.clockView = "approvals"; }
   if (xeroReturn && state.me.role === "admin") {
     state.tab = "leave";
     state.leaveMsg = { connected: "Xero connected. Onshore balances are syncing.", cancelled: "Xero connection was cancelled.",

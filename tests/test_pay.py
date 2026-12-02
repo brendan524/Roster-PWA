@@ -91,7 +91,7 @@ def test_fitness_casual(source):
                         "Broken Shift Allowance": 1, "Excess Fares Allowance": 1}
     text = " | ".join(p["flags"])
     assert "20 min late — 0.25 h docked" in text
-    assert "31 min clocked outside the roster — not paid unless you approve" in text
+    assert "31 min clocked outside the roster — not paid unless approved" in text
     assert "no clock-in or clock-out" in text
 
 
@@ -303,7 +303,7 @@ def test_campus_patterns_and_travel_eligibility(source, monkeypatch):
     assert jody["Sessional Teaching"] == 7.5 and "Vehicle Allowance (cents per KM)" not in other
     assert other["Non-Teaching Duties"] == 1.0
     assert "5 teaching hours — the full daily rate" in " | ".join(by["AB0016"]["flags"])
-    assert "clocked 30 min longer than the rostered shift" in " | ".join(by["AB0019"]["flags"])
+    assert "clocked 30 min outside the roster — not paid unless approved" in " | ".join(by["AB0019"]["flags"])
 
 
 def test_admin_travel_toggle(client, source):
@@ -450,3 +450,187 @@ def test_pay_report_doesnt_flag_shifts_on_leave(source):
     p = by["AB0010"]
     assert p["flags"] == [] and "On approved annual leave" in p["shifts"][0]["notes"]
     assert p["leave"] == ["Annual leave: 1 day (Wed 7 Oct)"]
+
+
+# ---- casual trainers with Leave switched off, approvals, offshore incentives and allowances ----
+
+def build_for(end, now=None):
+    service = app.dependency_overrides[get_roster_service]()
+    with SessionLocal() as db:
+        rep = payreport.build(db, service, end, now=now or NOW)
+        db.commit()
+    return rep, {p["staff_id"]: p for p in rep["people"]}
+
+
+def test_casual_trainer_with_leave_switched_off_still_gets_teaching_items(source):
+    """Casuals often have the Leave tab off; "Casual" on record still makes them an employee."""
+    person("AB0018", "Casual", has_leave=False)
+    d = date(2026, 10, 6)
+    roster(source, (d, "AB0018", "09:00", "12:00", "First Aid", "Melton - Galactic", 2.5))
+    clock("AB0018", d, "08:55", "12:00")
+    _, by = build()
+    p = by["AB0018"]
+    assert p["employment"] == "casual"
+    assert items(p)["Sessional Teaching"] == 2.5 and items(p)["Non-Teaching Duties"] == 0.5
+
+
+def test_contract_status_with_leave_off_is_still_a_contractor(source):
+    person("AB0011", "Contract", has_leave=False)
+    person("AB0012", "", has_leave=False)
+    d = date(2026, 10, 6)
+    roster(source, (d, "AB0011", "09:00", "11:00", "Fitness", "AB HQ", None),
+           (d, "AB0012", "09:00", "11:00", "Fitness", "AB HQ", None))
+    clock("AB0011", d, "09:00", "11:00")
+    clock("AB0012", d, "09:00", "11:00")
+    _, by = build()
+    assert by["AB0011"]["employment"] == by["AB0012"]["employment"] == "contractor"
+
+
+def approver(client, sid="AB0001"):
+    add_staff(sid, f"{sid.lower()}@x.au", role="admin")
+    login(client, f"{sid.lower()}@x.au")
+
+
+def test_approving_time_outside_the_roster_pays_it(client, source):
+    person("AB0010")
+    wed = date(2026, 10, 7)
+    roster(source, (wed, "AB0010", "09:00", "10:00", "Fitness", "AB HQ", None))
+    clock("AB0010", wed, "08:59", "10:30")  # 31 min outside the roster
+    rep, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 1
+    [n] = rep["approvals"]
+    assert n["kind"] == "extra" and n["minutes"] == 31 and n["approved_by"] is None
+    approver(client)
+    r = client.post("/api/admin/approvals", json={"staff_id": "AB0010", "date": "2026-10-07", "start": "09:00", "kind": "extra"})
+    assert r.status_code == 200
+    rep, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 1.5  # 08:59–10:30 → 1.5 h
+    assert rep["approvals"][0]["approved_by"] == "Ab0001"
+    assert not any("not paid unless approved" in f for f in by["AB0010"]["flags"])
+    # Undo puts it back.
+    client.post("/api/admin/approvals/undo", json={"staff_id": "AB0010", "date": "2026-10-07", "start": "09:00", "kind": "extra"})
+    _, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 1
+
+
+def test_approval_has_to_be_redone_if_the_time_grows(client, source):
+    person("AB0010")
+    wed = date(2026, 10, 7)
+    roster(source, (wed, "AB0010", "09:00", "10:00", "Fitness", "AB HQ", None))
+    clock("AB0010", wed, "09:00", "10:30")
+    approver(client)
+    client.post("/api/admin/approvals", json={"staff_id": "AB0010", "date": "2026-10-07", "start": "09:00", "kind": "extra"})
+    from app.models import PunchVoid
+    with SessionLocal() as db:  # an admin corrects the clock-out to much later: void it and enter the new one
+        out = db.query(Punch).filter_by(staff_id="AB0010", kind="out").one()
+        db.add(PunchVoid(punch_id=out.id, voided_by="AB0001", reason="Wrong time"))
+        db.commit()
+    clock("AB0010", wed, None, "12:00")
+    rep, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 1
+    assert rep["approvals"][0]["approved_by"] is None and rep["approvals"][0]["was_approved_minutes"] == 30
+
+
+def test_approving_a_missed_clock_in_pays_the_rostered_shift(client, source):
+    person("AB0010")
+    thu = date(2026, 10, 8)
+    roster(source, (thu, "AB0010", "09:00", "11:00", "Fitness", "AB HQ", None))
+    rep, by = build()
+    assert items(by["AB0010"]) == {} and rep["approvals"][0]["kind"] == "no_clock"
+    approver(client)
+    assert client.post("/api/admin/approvals", json={"staff_id": "AB0010", "date": "2026-10-08", "start": "09:00",
+                                                     "kind": "no_clock"}).status_code == 200
+    _, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 2
+    assert "approved by Ab0001, paid as rostered" in " ".join(by["AB0010"]["shifts"][0]["notes"])
+
+
+def test_approving_an_unrostered_clock_in_pays_the_clocked_time(client, source):
+    person("AB0010")
+    roster(source)
+    clock("AB0010", date(2026, 10, 9), "16:00", "18:10")
+    rep, by = build()
+    assert rep["approvals"][0]["kind"] == "unrostered" and rep["approvals"][0]["start"] == "16:00"
+    assert items(by["AB0010"]) == {}
+    approver(client)
+    client.post("/api/admin/approvals", json={"staff_id": "AB0010", "date": "2026-10-09", "start": "16:00", "kind": "unrostered"})
+    _, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 2.25
+
+
+def test_first_aid_extra_time_approved_goes_to_non_teaching(client, source):
+    person("AB0018", "Casual")
+    d = date(2026, 10, 6)
+    roster(source, (d, "AB0018", "09:00", "12:00", "First Aid", "Melton - Galactic", 2.5))
+    clock("AB0018", d, "08:30", "12:00")
+    _, by = build()
+    assert items(by["AB0018"])["Non-Teaching Duties"] == 0.5
+    approver(client)
+    client.post("/api/admin/approvals", json={"staff_id": "AB0018", "date": "2026-10-06", "start": "09:00", "kind": "extra"})
+    _, by = build()
+    assert items(by["AB0018"])["Non-Teaching Duties"] == 1.0
+
+
+def test_only_pay_approvers_can_approve(client, source, monkeypatch):
+    person("AB0010")
+    roster(source, (date(2026, 10, 8), "AB0010", "09:00", "11:00", "Fitness", "AB HQ", None))
+    approver(client, "AB0002")  # an admin, but not in PAY_APPROVERS
+    body = {"staff_id": "AB0010", "date": "2026-10-08", "start": "09:00", "kind": "no_clock"}
+    assert client.post("/api/admin/approvals", json=body).status_code == 403
+    monkeypatch.setattr(get_settings(), "pay_approvers", "AB0001,AB0002")
+    assert client.post("/api/admin/approvals", json=body).status_code == 200
+    # Something that doesn't need approval can't be approved.
+    body["start"] = "07:00"
+    assert client.post("/api/admin/approvals", json=body).status_code == 404
+
+
+def test_offshore_incentive_paid_in_the_last_pay_run_of_the_next_month(source):
+    from app.models import ExpenseClaim
+    person("AB0030", "Salaried", location="offshore")
+    roster(source)
+    with SessionLocal() as db:
+        db.add(ExpenseClaim(staff_id="AB0030", expense_date=date(2026, 10, 31), kind="incentive", category="incentive",
+                            incentive_type="monthly", details="[]", amount=5000, currency="PHP", description="October",
+                            status="approved", decided_at=datetime(2026, 11, 2, tzinfo=UTC)))
+        db.commit()
+    first_nov = date(2026, 11, 1)  # pay day Wed 4 Nov: not yet
+    _, by = build_for(first_nov, now=datetime(2026, 11, 2, tzinfo=UTC))
+    assert "Incentive (PHP)" not in items(by["AB0030"])
+    assert by["AB0030"]["later"] == ["₱5,000.00 incentive for October 2026 — paid on Wed 18 Nov (the last pay run of November)"]
+    last_nov = date(2026, 11, 15)  # pay day Wed 18 Nov: the last November pay run
+    _, by = build_for(last_nov, now=datetime(2026, 11, 16, tzinfo=UTC))
+    assert items(by["AB0030"])["Incentive (PHP)"] == 5000 and by["AB0030"]["later"] == []
+
+
+def test_offshore_fuel_allowance_first_run_of_month_and_dylans_every_pay(source, monkeypatch):
+    monkeypatch.setattr(get_settings(), "offshore_travel_allowance", "AB0031:1000")
+    person("AB0030", "Salaried", location="offshore")
+    person("AB0031", "Salaried", location="offshore")  # Dylan
+    person("AB0010")  # onshore: no peso allowances
+    roster(source)
+    _, by = build_for(date(2026, 11, 1), now=datetime(2026, 11, 2, tzinfo=UTC))  # pay day 4 Nov: first in November
+    assert items(by["AB0030"]) == {"Fuel Allowance (PHP)": 1000, "Days worked": 0}
+    assert items(by["AB0031"]) == {"Fuel Allowance (PHP)": 1000, "Travel Allowance (PHP)": 1000, "Days worked": 0}
+    assert "AB0010" not in by
+    _, by = build_for(date(2026, 11, 15), now=datetime(2026, 11, 16, tzinfo=UTC))  # pay day 18 Nov
+    assert "AB0030" not in by or "Fuel Allowance (PHP)" not in items(by["AB0030"])
+    assert items(by["AB0031"]) == {"Travel Allowance (PHP)": 1000, "Days worked": 0}
+
+
+def test_daily_email_lists_what_needs_approval_with_a_link(client, source, monkeypatch):
+    monkeypatch.setattr(get_settings(), "app_url", "https://hr.example")
+    person("AB0010")
+    today = datetime.now(MEL).date()
+    y = today - timedelta(days=1)
+    months = {f"{d:%Y-%m}" for d in (today - timedelta(days=30), today, today + timedelta(days=15))}
+    tabs = {m: [HEADER] for m in months}
+    tabs[f"{y:%Y-%m}"].append([y.isoformat(), "AB0010", "Ab0010", "Fitness", "Class", "09:00", "10:00", "AB HQ", "", "", ""])
+    source.tabs = tabs
+    service = app.dependency_overrides[get_roster_service]()
+    with SessionLocal() as db:
+        body = jobs.build_digest(db, service, datetime.now(UTC))
+    assert "Not paid unless approved — approve or leave unpaid at https://hr.example/?approvals=1" in body
+    assert "• Ab0010 — " in body and "no clock-in or clock-out" in body
+    approver(client)
+    r = client.get("/api/admin/approvals").json()
+    assert r["can_approve"] is True and r["items"][0]["kind"] == "no_clock"

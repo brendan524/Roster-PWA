@@ -152,7 +152,7 @@ def test_offshore_incentive_claims(setup):
     assert claim(c, category="incentive", client="Acme", description="Retained client").status_code == 400  # no type
     assert claim(c, category="incentive", incentive_type="retention", client="", description="Retained client").status_code == 400
     r = claim(c, category="incentive", incentive_type="retention", client="Acme Gym", amount="2000",
-              description="Client renewed for 12 months")
+              expense_date="2026-09-15", description="Client renewed for 12 months")  # paid in October's last run
     assert r.status_code == 200 and r.json()["kind"] == "incentive" and r.json()["amount_text"] == "₱2,000.00"
     with SessionLocal() as db:
         m = db.query(EmailOutbox).filter(EmailOutbox.subject.startswith("Incentive claim")).one()

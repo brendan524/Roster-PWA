@@ -419,3 +419,4 @@ table.bookings a { color: var(--blue-dark); font-weight: 700; }
 .blue-tag-opt:first-child { border-top: 0; }
 .blue-tag-opt b { color: var(--blue-dark); margin-right: 2px; }
 .blue-tag-opt:hover, .blue-tag-opt:focus { background: #EAF8FE; }
+.leave-actions { display: flex; gap: 8px; margin-top: 10px; }

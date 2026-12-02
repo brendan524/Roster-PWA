@@ -7,6 +7,11 @@ append-only rows with source "auto", so they show up (and can be corrected)
 like any other. Each one has a fixed id built from the shift, so the job can
 run any number of times without doubling up, and a punch an admin removes is
 not put back.
+
+If they clock in themselves (phone or kiosk), that clock-in is used instead of
+an automatic one, and they're still clocked out automatically at the rostered
+end unless they clock out themselves. (Otherwise their own clock-in plus an
+automatic one would look like two clock-ins, one with "no clock-out".)
 """
 
 from __future__ import annotations
@@ -19,12 +24,13 @@ from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 
 from app.models import Staff
-from app.punches import record_punch, shift_bounds, utcnow
+from app.punches import effective_punches, record_punch, shift_bounds, utcnow
 from app.roster import RosterService
 
 log = logging.getLogger(__name__)
 
 LOOKBACK = timedelta(hours=36)  # shifts that started this recently are (re)checked
+OWN_PUNCH_WINDOW = timedelta(hours=3)  # their own clock-in/out this close to the shift counts for it
 
 
 def _client_id(staff_id: str, kind: str, at: datetime) -> str:
@@ -52,7 +58,11 @@ def run(db: Session, service: RosterService, now: datetime | None = None) -> int
         lv = leave.get((shift.staff_id, shift.date))
         if lv and lv["status"] == "approved" and not lv["half"]:
             continue  # on leave that day
-        due = [("in", start)] + ([("out", end)] if end <= now else [])
+        own = [p for p in effective_punches(db, [staff.staff_id], start - OWN_PUNCH_WINDOW, end + OWN_PUNCH_WINDOW)
+               if p.source != "auto"]
+        own_in = any(p.kind == "in" for p in own)
+        own_out = any(p.kind == "out" and p.occurred_at >= start - OWN_PUNCH_WINDOW for p in own)
+        due = ([] if own_in else [("in", start)]) + ([("out", end)] if end <= now and not own_out else [])
         for kind, at in due:
             result = record_punch(db, staff=staff, kind=kind, source="auto", client_id=_client_id(staff.staff_id, kind, at),
                                   occurred_at=at, geo_status="auto", reason="Automatic (rostered times)")
