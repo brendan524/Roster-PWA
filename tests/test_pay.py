@@ -635,3 +635,30 @@ def test_daily_email_lists_what_needs_approval_with_a_link(client, source, monke
     approver(client)
     r = client.get("/api/admin/approvals").json()
     assert r["can_approve"] is True and r["items"][0]["kind"] == "no_clock"
+
+
+def test_dont_pay_records_the_decision_and_stops_asking(client, source, monkeypatch):
+    person("AB0010")
+    wed, thu = date(2026, 10, 7), date(2026, 10, 8)
+    roster(source, (wed, "AB0010", "09:00", "10:00", "Fitness", "AB HQ", None),
+           (thu, "AB0010", "09:00", "11:00", "Fitness", "AB HQ", None))
+    clock("AB0010", wed, "08:30", "10:00")  # 30 min early: outside the roster
+    approver(client)
+    for d, kind in (("2026-10-07", "extra"), ("2026-10-08", "no_clock")):
+        r = client.post("/api/admin/approvals", json={"staff_id": "AB0010", "date": d, "start": "09:00",
+                                                      "kind": kind, "decision": "declined"})
+        assert r.status_code == 200 and r.json()["decision"] == "declined"
+    rep, by = build()
+    p = by["AB0010"]
+    assert items(p)["Casual Ordinary Hours"] == 1  # still only the rostered hour, and nothing for Thursday
+    assert {n["kind"]: n["declined_by"] for n in rep["approvals"]} == {"extra": "Ab0001", "no_clock": "Ab0001"}
+    assert all(n["approved_by"] is None for n in rep["approvals"])
+    assert not any("unless approved" in f for f in p["flags"])  # decided: no longer flagged
+    notes = " ".join(n for s in p["shifts"] for n in s["notes"])
+    assert "not paid — Ab0001 decided not to pay it" in notes
+    # Changing your mind: Undo, then approve.
+    body = {"staff_id": "AB0010", "date": "2026-10-08", "start": "09:00", "kind": "no_clock"}
+    client.post("/api/admin/approvals/undo", json=body)
+    client.post("/api/admin/approvals", json=body)
+    _, by = build()
+    assert items(by["AB0010"])["Casual Ordinary Hours"] == 3

@@ -2268,33 +2268,40 @@ async function renderApprovals(reload = false) {
   }
   if (state.tab !== "clock" || state.clockView !== "approvals") return;
   const A = state.approvals;
-  const waiting = A.items.filter((n) => !n.approved_by);
-  const done = A.items.filter((n) => n.approved_by);
+  const waiting = A.items.filter((n) => !n.approved_by && !n.declined_by);
+  const paid = A.items.filter((n) => n.approved_by);
+  const unpaid = A.items.filter((n) => n.declined_by);
   const msg = h("p", { class: "form-error", hidden: true, role: "alert" });
-  const act = (n, undo) => async (e) => {
+  const act = (n, what) => async (e) => {
     e.target.disabled = true; msg.hidden = true;
     try {
-      await api(`/api/admin/approvals${undo ? "/undo" : ""}`, { method: "POST",
-        body: { staff_id: n.staff_id, date: n.date, start: n.start, kind: n.kind } });
+      const body = { staff_id: n.staff_id, date: n.date, start: n.start, kind: n.kind };
+      if (what === "undo") await api("/api/admin/approvals/undo", { method: "POST", body });
+      else await api("/api/admin/approvals", { method: "POST", body: { ...body, decision: what } });
       await renderApprovals(true);
     } catch (ex) { msg.textContent = ex.message; msg.hidden = false; e.target.disabled = false; }
   };
-  const card = (n) => h("article", { class: `leave-req st-${n.approved_by ? "approved" : "pending"}` },
-    h("div", { class: "row1" }, h("b", {}, n.name),
-      h("span", { class: `pill ${n.approved_by ? "approved" : "pending"}` }, APPROVAL_KIND[n.kind] || n.kind)),
-    h("div", {}, n.what),
-    n.was_approved_minutes != null ? h("div", { class: "meta" }, `Approved earlier for ${n.was_approved_minutes} min — it's now ${n.minutes} min, so it needs approving again.`) : null,
-    n.approved_by ? h("div", { class: "meta" }, `Approved by ${n.approved_by}`) : null,
-    A.can_approve ? h("div", { class: "leave-actions" }, n.approved_by
-      ? h("button", { class: "btn small secondary", onclick: act(n, true) }, "Undo")
-      : h("button", { class: "btn small approve", onclick: act(n, false) }, "Approve — pay it")) : null);
+  const card = (n) => {
+    const st = n.approved_by ? "approved" : n.declined_by ? "declined" : "pending";
+    return h("article", { class: `leave-req st-${st}` },
+      h("div", { class: "row1" }, h("b", {}, n.name), h("span", { class: `pill ${st}` }, APPROVAL_KIND[n.kind] || n.kind)),
+      h("div", {}, n.what),
+      n.was_approved_minutes != null ? h("div", { class: "meta" }, `Decided earlier for ${n.was_approved_minutes} min — it's now ${n.minutes} min, so it needs deciding again.`) : null,
+      n.approved_by ? h("div", { class: "meta" }, `Approved by ${n.approved_by} — paid`) : null,
+      n.declined_by ? h("div", { class: "meta" }, `${n.declined_by} decided not to pay it`) : null,
+      A.can_approve ? h("div", { class: "leave-actions" }, st === "pending"
+        ? [h("button", { class: "btn small approve", onclick: act(n, "approved") }, "Approve — pay it"),
+          h("button", { class: "btn small decline", onclick: act(n, "declined") }, "Don't pay")]
+        : h("button", { class: "btn small secondary", onclick: act(n, "undo") }, "Undo")) : null);
+  };
   render(
     head, clockSwitch(),
     h("p", { class: "hint" }, "Time the pay report won't pay unless it's approved: clocked outside the rostered times, a rostered shift with no clock-in, or a clock-in with no rostered shift. This fortnight and the last."
-      + (A.can_approve ? "" : " Only the pay approvers can approve.")),
+      + (A.can_approve ? "" : " Only the pay approvers can decide.")),
     msg,
-    waiting.length ? waiting.map(card) : h("div", { class: "empty" }, h("strong", {}, "Nothing waiting"), "Everyone clocked in line with the roster."),
-    done.length ? [h("h2", { class: "month-title" }, "Approved"), done.map(card)] : null,
+    waiting.length ? waiting.map(card) : h("div", { class: "empty" }, h("strong", {}, "Nothing waiting"), "Everything has been decided."),
+    paid.length ? [h("h2", { class: "month-title" }, "Approved — paid"), paid.map(card)] : null,
+    unpaid.length ? [h("h2", { class: "month-title" }, "Not paid"), unpaid.map(card)] : null,
   );
 }
 

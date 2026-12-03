@@ -213,21 +213,33 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
     approvals = {(a.staff_id, a.work_date, a.start, a.kind): a for a in db.query(PayApproval).filter(
         PayApproval.work_date >= start - timedelta(days=1), PayApproval.work_date <= end + timedelta(days=1))}
     needs: list[dict] = []
+    notes_declined: set[tuple] = set()  # (staff, date, start, kind) an approver decided not to pay
 
     def approval(sid: str, d: date, st: str, kind: str, minutes: int, what: str, name: str) -> PayApproval | None:
         """Record that this needs approval; return the approval if it covers it (re-approve if it grew)."""
         a = approvals.get((sid, d, st, kind))
-        ok = a if a is not None and minutes <= a.minutes + TOLERANCE_MIN else None
+        current = a if a is not None and minutes <= a.minutes + TOLERANCE_MIN else None  # still covers it
+        ok = current if current is not None and current.decision == "approved" else None
+        declined = current if current is not None and current.decision == "declined" else None
         if start <= d <= end:
             needs.append({"staff_id": sid, "name": name, "date": d.isoformat(), "start": st, "kind": kind,
                           "minutes": minutes, "what": what,
-                          "approved_by": (staff[a.approved_by].name if a.approved_by in staff else a.approved_by) if ok else None,
-                          "approved_at": ok.approved_at.isoformat() if ok else None,
-                          "was_approved_minutes": a.minutes if a is not None and ok is None else None})
+                          "approved_by": by_whom(ok) if ok else None,
+                          "declined_by": by_whom(declined) if declined else None,
+                          "decided_at": current.approved_at.isoformat() if current else None,
+                          "was_approved_minutes": a.minutes if a is not None and current is None else None})
+        if declined is not None:
+            # Decided: not paid. Say so instead of "unless approved", and don't ask again.
+            notes_declined.add((sid, d, st, kind))
         return ok
 
     def by_whom(a: PayApproval) -> str:
         return staff[a.approved_by].name if a.approved_by in staff else a.approved_by
+
+    def declined_note(sid: str, d: date, st: str, kind: str) -> str | None:
+        """'not paid — X decided not to pay' if an approver said no; None if it's still waiting."""
+        a = approvals.get((sid, d, st, kind))
+        return f"not paid — {by_whom(a)} decided not to pay it" if (sid, d, st, kind) in notes_declined else None
 
     for sh in sorted(in_period, key=lambda x: (x.date, x.start)):
         pr = person(sh.staff_id, sh.staff_name)
@@ -257,8 +269,11 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
             ok = approval(sh.staff_id, sh.date, sh.start, "no_clock", _mins(re_ - rs),
                           f"{_day(sh.date)} {sh.start}–{sh.end}: rostered, but no clock-in or clock-out", pr.name)
             if ok is None:
-                row["notes"].append("Didn't clock in — not paid unless approved")
-                pr.flags.append(f"{_day(sh.date)} {sh.start}–{sh.end}: no clock-in or clock-out — not paid unless approved")
+                if (no := declined_note(sh.staff_id, sh.date, sh.start, "no_clock")):
+                    row["notes"].append(f"Didn't clock in — {no}")
+                else:
+                    row["notes"].append("Didn't clock in — not paid unless approved")
+                    pr.flags.append(f"{_day(sh.date)} {sh.start}–{sh.end}: no clock-in or clock-out — not paid unless approved")
                 continue
             row["notes"].append(f"Didn't clock in — approved by {by_whom(ok)}, paid as rostered")
             row["approved_day"] = True
@@ -300,8 +315,11 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
                               f"{_day(sh.date)} {sh.start}–{sh.end}: clocked {row['clock_in'] or '?'}–{row['clock_out'] or '?'}, "
                               f"{extra} min outside the roster", pr.name)
                 if ok is None:
-                    row["notes"].append(f"{extra} min clocked outside the roster — not paid unless approved")
-                    pr.flags.append(f"{_day(sh.date)}: clocked {extra} min outside the roster — not paid unless approved")
+                    if (no := declined_note(sh.staff_id, sh.date, sh.start, "extra")):
+                        row["notes"].append(f"{extra} min clocked outside the roster — {no}")
+                    else:
+                        row["notes"].append(f"{extra} min clocked outside the roster — not paid unless approved")
+                        pr.flags.append(f"{_day(sh.date)}: clocked {extra} min outside the roster — not paid unless approved")
                 else:
                     hrs = round15(extra / 60)
                     fa_extra[sh.staff_id][sh.date] += hrs
@@ -334,8 +352,11 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
                               f"{_day(sh.date)} {sh.start}–{sh.end}: clocked {row['clock_in'] or '?'}–{row['clock_out'] or '?'}, "
                               f"{extra} min outside the roster", pr.name)
                 if ok is None:
-                    row["notes"].append(f"{extra} min clocked outside the roster — not paid unless approved")
-                    pr.flags.append(f"{_day(sh.date)}: {extra} min clocked outside the roster — not paid unless approved")
+                    if (no := declined_note(sh.staff_id, sh.date, sh.start, "extra")):
+                        row["notes"].append(f"{extra} min clocked outside the roster — {no}")
+                    else:
+                        row["notes"].append(f"{extra} min clocked outside the roster — not paid unless approved")
+                        pr.flags.append(f"{_day(sh.date)}: {extra} min clocked outside the roster — not paid unless approved")
                 else:
                     # Approved: pay the whole clocked time (lateness is still netted off).
                     paid = max(paid, round15(_h((cout or re_) - (cin or rs))))
@@ -360,8 +381,9 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
             ok = approval(x.staff_id, at.date(), f"{t_in:%H:%M}", "unrostered", mins,
                           f"{_day(at.date())}: clocked {t_in:%H:%M}–{t_out:%H:%M} with no rostered shift", pr.name)
             if ok is None:
-                pr.flags.append(f"{_day(at.date())}: clocked {t_in:%H:%M}–{t_out:%H:%M} with no rostered shift — "
-                                "not paid unless approved")
+                if not declined_note(x.staff_id, at.date(), f"{t_in:%H:%M}", "unrostered"):
+                    pr.flags.append(f"{_day(at.date())}: clocked {t_in:%H:%M}–{t_out:%H:%M} with no rostered shift — "
+                                    "not paid unless approved")
                 continue
             paid = round15(mins / 60)
             pr.shifts.append({"date": at.date().isoformat(), "start": f"{t_in:%H:%M}", "end": f"{t_out:%H:%M}",
@@ -540,7 +562,8 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
         "period_start": start.isoformat(), "period_end": end.isoformat(), "pay_day": pay_day(end).isoformat(),
         "generated_at": now.isoformat(),
         "people": [p.out() for p in out_people],
-        "approvals": sorted(needs, key=lambda n: (n["approved_by"] is not None, n["date"], n["name"].lower())),
+        "approvals": sorted(needs, key=lambda n: (n["approved_by"] is not None or n["declined_by"] is not None,
+                                                  n["date"], n["name"].lower())),
         "tracker": teaching_tracker(db, staff, {p.staff_id: p.teaching_delivered for p in out_people}, end),
     }
 

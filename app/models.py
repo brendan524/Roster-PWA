@@ -291,8 +291,9 @@ class PayApproval(Base):
     work_date: Mapped[date] = mapped_column(Date)
     start: Mapped[str] = mapped_column(String(5))  # rostered start ("HH:MM"); for unrostered, the clock-in time
     kind: Mapped[str] = mapped_column(String(12))  # extra | no_clock | unrostered
-    minutes: Mapped[int] = mapped_column(Integer)  # what was approved (re-approval needed if it grows)
-    approved_by: Mapped[str] = mapped_column(String(32))
+    minutes: Mapped[int] = mapped_column(Integer)  # what was decided on (decide again if it grows)
+    decision: Mapped[str] = mapped_column(String(10), default="approved")  # approved (pay it) | declined (don't)
+    approved_by: Mapped[str] = mapped_column(String(32))  # who decided, either way
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

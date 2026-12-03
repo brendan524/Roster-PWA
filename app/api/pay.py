@@ -111,7 +111,8 @@ def needing_approval(db: Session, service: RosterService, periods: int = 2) -> l
     out = []
     for i in range(periods):
         out += _build(db, service, cur_end - timedelta(days=payreport.PERIOD_DAYS * i)).get("approvals", [])
-    return sorted(out, key=lambda n: (n["approved_by"] is not None, n["date"], n["name"].lower()))
+    return sorted(out, key=lambda n: (n["approved_by"] is not None or n["declined_by"] is not None,
+                                      n["date"], n["name"].lower()))
 
 
 @router.get("/approvals")
@@ -125,6 +126,7 @@ class ApprovalIn(BaseModel):
     date: date
     start: str = Field(pattern=r"^\d{2}:\d{2}$")
     kind: str = Field(pattern="^(extra|no_clock|unrostered)$")
+    decision: str = Field("approved", pattern="^(approved|declined)$")  # pay it | don't pay it
 
 
 def _approver(admin: Staff) -> None:
@@ -135,7 +137,7 @@ def _approver(admin: Staff) -> None:
 @router.post("/approvals")
 def approve(body: ApprovalIn, admin: Staff = Depends(admin_staff), db: Session = Depends(get_db),
             service: RosterService = Depends(get_roster_service)):
-    """Approve it to be paid. The minutes come from the current clock-ins, not the browser."""
+    """Decide: pay it ("approved") or don't ("declined"). The minutes come from the current clock-ins."""
     _approver(admin)
     rep = _build(db, service, payreport.period_for(body.date)[1])
     item = next((n for n in rep.get("approvals", []) if n["staff_id"] == body.staff_id and n["date"] == body.date.isoformat()
@@ -146,9 +148,10 @@ def approve(body: ApprovalIn, admin: Staff = Depends(admin_staff), db: Session =
                                           kind=body.kind).first() or PayApproval(
         staff_id=body.staff_id, work_date=body.date, start=body.start, kind=body.kind)
     row.minutes, row.approved_by, row.approved_at = item["minutes"], admin.staff_id, datetime.now(UTC)
+    row.decision = body.decision
     db.add(row)
     db.commit()
-    return {"ok": True, "approved_by": admin.name}
+    return {"ok": True, "decision": body.decision, "by": admin.name}
 
 
 @router.post("/approvals/undo")

@@ -92,7 +92,7 @@ def build_digest(db: Session, service: RosterService, now: datetime) -> str | No
     # Time that isn't paid until an approver OKs it (Clock → Approvals).
     try:
         from app.api.pay import needing_approval
-        waiting = [n for n in needing_approval(db, service) if n["approved_by"] is None]
+        waiting = [n for n in needing_approval(db, service) if n["approved_by"] is None and n["declined_by"] is None]
     except Exception:  # noqa: BLE001 — roster unreadable: the roster alert covers it
         log.warning("Digest: couldn't work out approvals", exc_info=True)
         waiting = []

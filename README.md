@@ -179,8 +179,9 @@ rostered shift with no clock-in or out, or a clock-in with no rostered shift. Ea
 - no clock-in → paid exactly as rostered;
 - no rostered shift → the clocked time, as ordinary hours.
 
-If the clock-ins change afterwards so there's more time than was approved, it needs approving again.
-**Undo** takes an approval back.
+Or tap **Don't pay**: it's recorded as decided (not paid), moves to "Not paid", stops being flagged in the pay
+report and drops off the daily email. If the clock-ins change afterwards so there's more time than was decided
+on, it needs deciding again. **Undo** takes either decision back.
 
 **Offshore (salaried) extras**, in pesos:
 - **Incentives** for a month are paid in the **last pay run of the following month** (October's on the last
