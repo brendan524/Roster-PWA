@@ -350,7 +350,7 @@ def test_digest_lists_new_venues(client, source, monkeypatch):
     assert "First Aid venues to set up" in body and "• Acme Pty Ltd" in body and "Galactic" not in body
 
 
-def test_first_aid_lateness_docked_and_long_day_flag(source, monkeypatch):
+def test_first_aid_lateness_not_docked_and_long_day_flag(source, monkeypatch):
     monkeypatch.setattr(get_settings(), "office_address", "HQ")
     person("AB0018", "Casual", travel_eligible=True)
     with SessionLocal() as db:
@@ -361,15 +361,16 @@ def test_first_aid_lateness_docked_and_long_day_flag(source, monkeypatch):
     mon, tue = date(2026, 10, 5), date(2026, 10, 6)
     roster(source, (mon, "AB0018", "09:00", "12:00", "First Aid", "Tullamarine", 2.5),
            (tue, "AB0018", "08:00", "16:00", "First Aid", "Far Client", 6.0))
-    clock("AB0018", mon, "09:20", "11:55")   # 20 late + 5 early = 25 min → 0.5 h docked
+    clock("AB0018", mon, "09:20", "11:55")   # 20 late + 5 early: noted, but the 0.5 h is still paid
     clock("AB0018", tue, "08:00", "16:00")
     _, by = build()
     p = by["AB0018"]
     it = items(p)
-    # Mon: 0.5 buffer − 0.5 docked = 0. Tue: 0.5 buffer + 190 min travel (3.17 h) = 3.67.
-    assert it["Non-Teaching Duties"] == 3.67 and it["Sessional Teaching"] == 2.5 + 5
+    # Mon: 0.5 buffer (not docked). Tue: 0.5 buffer + 190 min travel (3.17 h) = 3.67.
+    assert it["Non-Teaching Duties"] == 0.5 + 3.67 and it["Sessional Teaching"] == 2.5 + 5
     text = " | ".join(p["flags"])
-    assert "20 min late and left 5 min early — 0.5 h docked from Non-Teaching Duties" in text
+    assert "docked" not in text
+    assert "20 min late and left 5 min early (not docked)" in p["shifts"][0]["notes"]
     assert "8.67 h paid (teaching 5 + non-teaching 3.67) — over 7.6 h in a day" in text
 
 

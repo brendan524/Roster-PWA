@@ -158,8 +158,10 @@ quantity for each Xero pay item — no dollar amounts — plus anything to check
   unless you approve it; each shift rounded to the nearest 15 min, minimum 1 h. Over 10 h/day or 38 h/week
   → Overtime. Public holidays → Public Holiday Hours. First Aid Allowance = days worked; a day with more than
   one shift = 1 Broken Shift + 1 Excess Fares.
-- **First Aid** (casual): Sessional Teaching = roster Teaching Hours (min 2 per course, max 5 per day);
-  Non-Teaching Duties = 0.5 h per course + travel time to client sites; Vehicle km for those trips;
+- **First Aid** (casual): paid for the scheduled time, not the clocked time. Sessional Teaching = roster
+  Teaching Hours (a course under 2 h is paid the award's 2-hour minimum; max 5 per day);
+  Non-Teaching Duties = 0.5 h per course, always (lateness / leaving early is noted on the shift, never
+  docked), + travel time to client sites; Vehicle km for those trips;
   First Aid + Laundry allowances = 1 per week worked. Out-of-hours courses are flagged.
 - **Contractors**: hours to check their invoices. **Offshore**: days worked, leave, problems.
 - **Who counts as what:** an employment type on record wins — Xero first, then the staff file's Employment

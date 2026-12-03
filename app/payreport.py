@@ -9,8 +9,8 @@ Pay follows the ROSTER; clock times check it.
   A day with more than one shift = 1 Broken Shift Allowance + 1 Excess Fares.
 - First Aid (casual): Sessional Teaching = the roster's teaching hours (at least
   2 per course, at most 5 per day). Non-Teaching Duties = 0.5 hours per course
-  plus travel time to client sites, less any lateness / leaving early (to 15
-  min); Vehicle km for the same trips. Days paid over 7.6 h are flagged. First Aid and
+  plus travel time to client sites (lateness / leaving early is noted, never
+  docked); Vehicle km for the same trips. Days paid over 7.6 h are flagged. First Aid and
   Laundry allowances = 1 per week (Mon–Sun) with at least one course worked.
   Courses outside 7am–7pm weekdays / 7am–12:30pm Saturdays, or on Sundays or
   public holidays, are flagged.
@@ -288,14 +288,12 @@ def build(db: Session, service: RosterService, end: date, now: datetime | None =
                 pr.flags.append(f"{_day(sh.date)}: no Teaching Hours in the roster — assumed {teaching:g} h; check")
             row["teaching_rostered"] = teaching
             pr.teaching_delivered += teaching
-            # Late / leaving early comes off Non-Teaching Duties (teaching hours stay as rostered).
-            missed = max(0, late) + max(0, early_leave)
-            dock = round15(missed / 60) if missed > TOLERANCE_MIN else 0.0
-            if dock:
+            # Late / leaving early is noted but never docked: the 0.5 h per course is always paid.
+            if max(0, late) + max(0, early_leave) > TOLERANCE_MIN:
                 why = " and ".join(w for w in (f"{late} min late" if late > 0 else "",
                                                 f"left {early_leave} min early" if early_leave > 0 else "") if w)
-                row["notes"].append(f"{why} — {dock:g} h docked from Non-Teaching Duties")
-                pr.flags.append(f"{_day(sh.date)}: {why} — {dock:g} h docked from Non-Teaching Duties")
+                row["notes"].append(f"{why} (not docked)")
+            dock = 0.0
             fa_days[sh.staff_id][sh.date].append((sh, teaching, dock))
             if extra > 15:
                 ok = approval(sh.staff_id, sh.date, sh.start, "extra", extra,
